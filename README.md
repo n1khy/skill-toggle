@@ -6,6 +6,8 @@ Universal, zero-dependency, reversible context-budget governor & on-demand skill
 
 Too many installed skills silently burn thousands of tokens every turn and degrade agent focus. `skill-toggle` measures overhead, enforces hard token budgets, saves named presets, and parks unused skills reversibly — **never deleting files**.
 
+**Launch video (Lunar Paradox):** https://youtu.be/dx13X6d1eYw
+
 ## Features
 
 - **Context profiler (`top`):** Ranks the heaviest live skills by estimated tokens/turn.
