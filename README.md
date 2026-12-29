@@ -22,8 +22,12 @@ pip install -e .
 ## Usage
 
 ```bash
-# Show discovered roots, live/parked counts, and read-only plugin count
+# Show discovered roots, live/parked counts, estimated tokens/turn, and plugins
 skill-toggle status
+
+# Audit dangling symlinks, duplicate real copies, and missing SKILL.md
+skill-toggle doctor
+skill-toggle doctor --fix    # safely removes dangling symlinks only
 
 # List all discovered skills (live and parked)
 skill-toggle list
@@ -39,6 +43,19 @@ skill-toggle enable my-heavy-skill
 
 # Structured output for scripts / agents
 skill-toggle --json status
+```
+
+## Optional Pre-Session Shell Wrapper
+
+If you want automatic pack activation before launching a CLI agent:
+
+```bash
+# Example helper in ~/.bashrc or ~/.zshrc
+ask-with() {
+  local task="$1"; shift
+  skill-toggle auto "$task" --apply
+  "$@"
+}
 ```
 
 ## Custom Packs (Optional)

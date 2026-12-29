@@ -2,8 +2,9 @@
 Universal, reversible on-demand skill manager for AI coding agents.
 
 Auto-discovers installed skill roots across harnesses, parses each skill's
-SKILL.md frontmatter dynamically for keyword matching, and parks unused skills
-in a reversible vault so agent context stays lean. Zero external dependencies.
+SKILL.md frontmatter dynamically for keyword matching, measures estimated
+per-turn context overhead, diagnoses broken links/duplicates, and parks unused
+skills in a reversible vault. Zero external dependencies.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import json
 import os
 import re
 import shutil
-import sys
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
 PROTECTED_SKILLS = frozenset({"skill-toggle"})
+MAX_SKILL_MD_BYTES = 65_536
 
 DEFAULT_ROOT_CANDIDATES: Tuple[Tuple[str, str], ...] = (
     ("antigravity", ".gemini/config/skills"),
@@ -67,6 +69,8 @@ class SkillMeta:
     state: str  # "live" or "parked"
     path: Path
     is_symlink: bool
+    has_skill_md: bool
+    prompt_bytes: int
 
 
 def default_vault_dir(home: Path) -> Path:
@@ -117,7 +121,8 @@ def discover_roots(
 
 def load_custom_packs(home: Optional[Path] = None) -> Dict[str, List[str]]:
     base_home = home or Path.home()
-    cfg = Path(os.environ.get("SKILL_TOGGLE_PACKS", "")) if os.environ.get("SKILL_TOGGLE_PACKS") else (
+    env_cfg = os.environ.get("SKILL_TOGGLE_PACKS")
+    cfg = Path(env_cfg).expanduser() if env_cfg else (
         base_home / ".config" / "skill-toggle" / "packs.json"
     )
     if not cfg.is_file():
@@ -135,15 +140,16 @@ def load_custom_packs(home: Optional[Path] = None) -> Dict[str, List[str]]:
     return packs
 
 
-def parse_skill_md(skill_dir: Path) -> Tuple[str, str]:
+def parse_skill_md(skill_dir: Path) -> Tuple[str, str, bool, int]:
+    """Return (name, description, has_skill_md, estimated_prompt_bytes)."""
     skill_md = skill_dir / "SKILL.md"
     if not skill_md.is_file():
-        return skill_dir.name, ""
+        return skill_dir.name, "", False, len(skill_dir.name.encode("utf-8"))
     try:
         with skill_md.open("r", encoding="utf-8", errors="ignore") as fh:
-            text = fh.read(65_536)
+            text = fh.read(MAX_SKILL_MD_BYTES)
     except OSError:
-        return skill_dir.name, ""
+        return skill_dir.name, "", False, len(skill_dir.name.encode("utf-8"))
 
     name = skill_dir.name
     description = ""
@@ -159,7 +165,10 @@ def parse_skill_md(skill_dir: Path) -> Tuple[str, str]:
                 name = v
             elif k == "description" and v:
                 description = v
-    return name, description
+
+    # Agents typically inject name + description + path per skill every turn
+    prompt_line = f"{name} ({skill_dir}): {description}\n"
+    return name, description, True, len(prompt_line.encode("utf-8"))
 
 
 def list_entries(directory: Path) -> List[Path]:
@@ -174,9 +183,9 @@ def scan_skills(roots: Sequence[SkillRoot]) -> List[SkillMeta]:
         for state, directory in (("live", root.live_dir), ("parked", root.parked_dir)):
             for entry in list_entries(directory):
                 if entry.is_symlink() and not entry.exists():
-                    name, desc = entry.name, ""
+                    name, desc, has_md, p_bytes = entry.name, "", False, 0
                 else:
-                    name, desc = parse_skill_md(entry)
+                    name, desc, has_md, p_bytes = parse_skill_md(entry)
                 skills.append(
                     SkillMeta(
                         name=entry.name or name,
@@ -185,9 +194,43 @@ def scan_skills(roots: Sequence[SkillRoot]) -> List[SkillMeta]:
                         state=state,
                         path=entry,
                         is_symlink=entry.is_symlink(),
+                        has_skill_md=has_md,
+                        prompt_bytes=p_bytes,
                     )
                 )
     return skills
+
+
+def estimate_context_metrics(roots: Sequence[SkillRoot]) -> Dict[str, object]:
+    """Estimate per-turn system-prompt overhead across unique live vs. parked skills."""
+    live_by_name: Dict[str, int] = {}
+    parked_by_name: Dict[str, int] = {}
+
+    for s in scan_skills(roots):
+        if s.is_symlink and not s.path.exists():
+            continue
+        if s.state == "live":
+            live_by_name[s.name] = max(live_by_name.get(s.name, 0), s.prompt_bytes)
+        else:
+            parked_by_name[s.name] = max(parked_by_name.get(s.name, 0), s.prompt_bytes)
+
+    live_bytes = sum(live_by_name.values())
+    parked_bytes = sum(
+        b for name, b in parked_by_name.items() if name not in live_by_name
+    )
+    total_bytes = live_bytes + parked_bytes
+    saved_pct = round((parked_bytes / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
+
+    # Rough ~4 bytes/token heuristic (clearly labeled as an estimate)
+    return {
+        "unique_live": len(live_by_name),
+        "unique_parked": len([n for n in parked_by_name if n not in live_by_name]),
+        "live_bytes": live_bytes,
+        "parked_bytes": parked_bytes,
+        "est_live_tokens": round(live_bytes / 4),
+        "est_parked_tokens": round(parked_bytes / 4),
+        "saved_percent": saved_pct,
+    }
 
 
 def tokenize(text: str) -> List[str]:
@@ -277,6 +320,42 @@ def count_dangling(directory: Path) -> int:
     return sum(1 for e in directory.iterdir() if e.is_symlink() and not e.exists())
 
 
+def run_doctor(roots: Sequence[SkillRoot], fix: bool = False) -> Dict[str, object]:
+    dangling_links: List[str] = []
+    removed_links: List[str] = []
+    missing_md: List[str] = []
+    real_copies: Dict[str, List[str]] = defaultdict(list)
+
+    for root in roots:
+        if not root.live_dir.exists():
+            continue
+        for entry in list_entries(root.live_dir):
+            if entry.is_symlink() and not entry.exists():
+                dangling_links.append(str(entry))
+                if fix:
+                    try:
+                        entry.unlink()
+                        removed_links.append(str(entry))
+                    except OSError:
+                        pass
+                continue
+            if not entry.is_symlink():
+                real_copies[entry.name].append(root.label)
+            if not (entry / "SKILL.md").is_file():
+                missing_md.append(f"{root.label}:{entry.name}")
+
+    duplicate_real = {
+        name: labels for name, labels in sorted(real_copies.items()) if len(labels) > 1
+    }
+    return {
+        "dangling_symlinks": dangling_links,
+        "removed_symlinks": removed_links,
+        "missing_skill_md": missing_md,
+        "duplicate_real_copies": duplicate_real,
+        "fixed": fix,
+    }
+
+
 def plugin_summary(home: Path) -> Tuple[int, List[Tuple[str, int]]]:
     items: List[Tuple[str, int]] = []
     total = 0
@@ -362,7 +441,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_status = sub.add_parser("status", help="Show discovered roots, live/parked counts, and plugins")
+    p_status = sub.add_parser("status", help="Show roots, live/parked counts, estimated tokens, and plugins")
     p_status.set_defaults(cmd="status")
 
     p_list = sub.add_parser("list", help="List discovered skills (live and parked)")
@@ -387,6 +466,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_auto.add_argument("--dry-run", action="store_true")
     p_auto.set_defaults(cmd="auto")
 
+    p_doc = sub.add_parser("doctor", help="Audit dangling symlinks, duplicate real copies, and missing SKILL.md")
+    p_doc.add_argument("--fix", action="store_true", help="Safely remove dangling symlinks")
+    p_doc.set_defaults(cmd="doctor")
+
     args = parser.parse_args(argv)
     home = Path.home()
     vault = args.vault.expanduser() if args.vault else default_vault_dir(home)
@@ -403,10 +486,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "parked": len(list_entries(root.parked_dir)),
                 "dangling": count_dangling(root.live_dir),
             })
+        ctx = estimate_context_metrics(roots)
         p_total, p_items = plugin_summary(home)
         payload = {
             "vault": str(vault),
             "roots": rows,
+            "context_estimate": ctx,
             "custom_packs": sorted(custom_packs.keys()),
             "plugins": {"total_skills": p_total, "count": len(p_items), "top": p_items[:6]},
         }
@@ -418,6 +503,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for r in rows:
             warn = f" | dangling: {r['dangling']}" if r["dangling"] else ""
             print(f"  {r['root']:12s} | live: {r['live']:3d} | parked: {r['parked']:3d}{warn}")
+        print(
+            f"\nEstimated prompt overhead (unique live): "
+            f"~{ctx['est_live_tokens']:,} tokens/turn ({ctx['unique_live']} skills, {ctx['live_bytes']:,} B)"
+        )
+        if ctx["unique_parked"]:
+            print(
+                f"  Parked savings: ~{ctx['est_parked_tokens']:,} tokens/turn "
+                f"({ctx['saved_percent']}% of tracked skill metadata)"
+            )
         if custom_packs:
             print(f"\nCustom packs: {', '.join(sorted(custom_packs))}")
         if p_total:
@@ -430,7 +524,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         skills = [s for s in scan_skills(roots) if args.state == "all" or s.state == args.state]
         if args.json:
             print(json.dumps([
-                {"name": s.name, "state": s.state, "root": s.root_label, "symlink": s.is_symlink}
+                {"name": s.name, "state": s.state, "root": s.root_label, "symlink": s.is_symlink, "prompt_bytes": s.prompt_bytes}
                 for s in skills
             ], indent=2))
             return 0
@@ -478,6 +572,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             applied = payload["applied"]  # type: ignore[index]
             prefix = "[dry-run] " if args.dry_run else ""
             print(f"{prefix}Enabled {applied['count']} matched skill instance(s).")  # type: ignore[index]
+        return 0
+
+    if args.cmd == "doctor":
+        report = run_doctor(roots, fix=args.fix)
+        if args.json:
+            print(json.dumps(report, indent=2))
+            return 0
+        dangling = report["dangling_symlinks"]  # type: ignore[assignment]
+        removed = report["removed_symlinks"]  # type: ignore[assignment]
+        missing = report["missing_skill_md"]  # type: ignore[assignment]
+        dups = report["duplicate_real_copies"]  # type: ignore[assignment]
+        print(f"Dangling symlinks : {len(dangling)}" + (f" (removed {len(removed)})" if args.fix else ""))
+        for item in dangling[:10]:
+            print(f"  - {item}")
+        print(f"Duplicate copies  : {len(dups)}")
+        for name, labels in list(dups.items())[:10]:
+            print(f"  - {name}: {', '.join(labels)}")
+        print(f"Missing SKILL.md  : {len(missing)}")
+        for item in missing[:10]:
+            print(f"  - {item}")
+        if not dangling and not dups and not missing:
+            print("\nAll skill roots look healthy.")
         return 0
 
     return 2

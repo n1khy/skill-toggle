@@ -5,8 +5,10 @@ from pathlib import Path
 
 from skill_toggle.cli import (
     discover_roots,
+    estimate_context_metrics,
     match_skills,
     parse_skill_md,
+    run_doctor,
     toggle_targets,
 )
 
@@ -28,9 +30,11 @@ def test_parse_and_dynamic_auto_match(tmp_path: Path) -> None:
     make_skill(skills_dir, "threejs-shaders", "Custom GLSL and WGSL shaders for WebGPU scenes.")
     make_skill(skills_dir, "skill-toggle", "Manage skills on demand.")
 
-    name, desc = parse_skill_md(skills_dir / "postgres-tuning")
+    name, desc, has_md, p_bytes = parse_skill_md(skills_dir / "postgres-tuning")
     assert name == "postgres-tuning"
     assert "PostgreSQL" in desc
+    assert has_md is True
+    assert p_bytes > 0
 
     roots = discover_roots(vault=vault_dir, explicit_roots=[skills_dir])
     matches = match_skills(roots, "help me optimize postgres indexes")
@@ -114,3 +118,37 @@ def test_json_cli_status(tmp_path: Path, capsys) -> None:
     out = json.loads(capsys.readouterr().out)
     assert out["roots"][0]["live"] == 1
     assert out["roots"][0]["parked"] == 0
+    assert out["context_estimate"]["unique_live"] == 1
+
+
+def test_context_metrics_and_doctor(tmp_path: Path) -> None:
+    skills_a = tmp_path / "a"
+    skills_b = tmp_path / "b"
+    vault = tmp_path / "vault"
+    make_skill(skills_a, "shared-dup", "Duplicate skill across roots.")
+    make_skill(skills_b, "shared-dup", "Duplicate skill across roots.")
+    make_skill(skills_a, "heavy-one", "A long description explaining how to work with heavy assets and pipelines.")
+    (skills_a / "missing-md").mkdir(parents=True)
+
+    dead_link = skills_a / "dead-link"
+    dead_link.symlink_to(tmp_path / "does-not-exist")
+
+    roots = discover_roots(vault=vault, explicit_roots=[skills_a, skills_b])
+
+    before = estimate_context_metrics(roots)
+    assert before["unique_live"] == 3
+    assert before["est_live_tokens"] > 0
+
+    toggle_targets(roots, vault, ["heavy-one"], "disable", {})
+    after = estimate_context_metrics(roots)
+    assert after["unique_parked"] == 1
+    assert after["saved_percent"] > 0
+
+    report = run_doctor(roots, fix=False)
+    assert str(dead_link) in report["dangling_symlinks"]
+    assert "shared-dup" in report["duplicate_real_copies"]
+    assert "a:missing-md" in report["missing_skill_md"]
+
+    fixed = run_doctor(roots, fix=True)
+    assert str(dead_link) in fixed["removed_symlinks"]
+    assert not dead_link.is_symlink()
