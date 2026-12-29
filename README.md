@@ -17,6 +17,8 @@ Too many installed skills silently burn thousands of tokens every turn and degra
 
 ## Measured Results (142 Skills, 5 Harnesses)
 
+![Real A/B benchmark proof from skill-toggle v0.5.0](assets/benchmark-proof.png)
+
 Real A/B dogfood run — **no tool (`142` skills, `~12,024` est. tokens/turn)** vs. **`skill-toggle focus --apply`** (full methodology & failure notes in [BENCHMARKS.md](BENCHMARKS.md)):
 
 | Scenario | Live Skills | Est. Tokens/Turn | Metadata Saved | 25-Turn Savings | Switch Time |
