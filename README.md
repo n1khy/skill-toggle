@@ -15,6 +15,17 @@ Too many installed skills silently burn thousands of tokens every turn and degra
 - **Health audit (`doctor --fix`):** Finds duplicate real copies, missing `SKILL.md`, and safely removes dangling symlinks.
 - **Multi-harness & safe:** Auto-discovers `~/.gemini/config/skills`, `~/.agents/skills`, `~/.claude/skills`, `~/.cursor/skills`, `~/.codex/skills`, `~/.opencode/skills`; pure Python 3.10+ stdlib; `fcntl` locking with Windows fallback; `--dry-run` & `--json` on every command.
 
+## Measured Results (142 Skills, 5 Harnesses)
+
+Real dogfood run on Linux (full methodology in [BENCHMARKS.md](BENCHMARKS.md)):
+
+| Command | Live Skills | Metadata Bytes | Est. Tokens/Turn | Saved | Wall Time |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`full`) | 142 | 48,098 B | ~12,024 | 0% | 47.7 ms |
+| `budget --max-tokens 6000 --apply` | 109 | 23,423 B | ~5,856 | **51.5%** | 92.7 ms |
+| `budget --max-tokens 3000 --apply` | 78 | 11,789 B | ~2,947 | **75.7%** | 82.3 ms |
+| `preset load full` (restore) | 142 | 48,098 B | ~12,024 | exact match | 78.1 ms |
+
 ## Install
 
 ```bash
