@@ -140,7 +140,8 @@ def parse_skill_md(skill_dir: Path) -> Tuple[str, str]:
     if not skill_md.is_file():
         return skill_dir.name, ""
     try:
-        text = skill_md.read_text(encoding="utf-8", errors="ignore")
+        with skill_md.open("r", encoding="utf-8", errors="ignore") as fh:
+            text = fh.read(65_536)
     except OSError:
         return skill_dir.name, ""
 
