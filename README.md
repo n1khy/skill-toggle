@@ -1,5 +1,7 @@
 # skill-toggle
 
+![skill-toggle — Lunar Paradox context-budget governor](assets/lunar-cover.jpg)
+
 [![Lunar Paradox](https://img.shields.io/badge/Organization-Lunar_Paradox-0a0e1a?style=for-the-badge&logo=probot&logoColor=d7b886)](https://lunarparadox.com)
 
 **`skills` / `gh skill` install agent skills. `skill-toggle` governs their context budget.**
@@ -8,7 +10,11 @@ Universal, zero-dependency, reversible context-budget governor & on-demand skill
 
 Too many installed skills silently burn thousands of tokens every turn and degrade agent focus. `skill-toggle` measures overhead, enforces hard token budgets, saves named presets, and parks unused skills reversibly — **never deleting files**.
 
-**Launch video (Lunar Paradox):** https://youtu.be/dx13X6d1eYw
+## Launch Film (36s · 4K)
+
+[![Watch the skill-toggle launch film on YouTube (Lunar Paradox)](assets/video-poster.jpg)](https://youtu.be/dx13X6d1eYw)
+
+**[Watch on YouTube — Lunar Paradox ↗](https://youtu.be/dx13X6d1eYw)**
 
 ## Features
 
