@@ -9,7 +9,7 @@ description = "Context-budget governor & reversible on-demand skill manager for 
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-authors = [{ name = "n1khy" }]
+authors = [{ name = "Lunar Paradox" }, { name = "n1khy" }]
 keywords = ["ai-agents", "skills", "claude-code", "cursor", "codex", "antigravity", "context-window"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -23,6 +23,16 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
 ]
+
+[project.urls]
+Homepage = "https://lunarparadox.com"
+Organization = "https://github.com/Lunar-Paradox"
+Repository = "https://github.com/n1khy/skill-toggle"
+Issues = "https://github.com/n1khy/skill-toggle/issues"
+Benchmarks = "https://github.com/n1khy/skill-toggle/blob/main/BENCHMARKS.md"
+Monograph = "https://labs.lunarparadox.com/skill-toggle-context-governor"
+News = "https://lunarparadox.com/news/skill-toggle-context-budget-governor"
+Video = "https://youtu.be/dx13X6d1eYw"
 
 [project.scripts]
 skill-toggle = "skill_toggle.cli:main"

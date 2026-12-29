@@ -1,5 +1,7 @@
 # skill-toggle
 
+[![Lunar Paradox](https://img.shields.io/badge/Organization-Lunar_Paradox-0a0e1a?style=for-the-badge&logo=probot&logoColor=d7b886)](https://lunarparadox.com)
+
 **`skills` / `gh skill` install agent skills. `skill-toggle` governs their context budget.**
 
 Universal, zero-dependency, reversible context-budget governor & on-demand skill manager for AI coding agents (**Antigravity, Claude Code, Cursor, Codex, OpenCode**).
@@ -92,6 +94,15 @@ ask-with() {
 - Most agents scan skill directories at session start or reload. `skill-toggle` updates disk immediately; changes take full effect on the next session reload.
 - `skill-toggle` does not modify built-in skills or plugins.
 
+## Ecosystem Links
+
+- **Launch Video (YouTube):** https://youtu.be/dx13X6d1eYw
+- **PyPI:** https://pypi.org/project/skill-toggle/
+- **News Write-up:** https://lunarparadox.com/news/skill-toggle-context-budget-governor
+- **Labs Monograph (`LP-GRAV-11`):** https://labs.lunarparadox.com/skill-toggle-context-governor
+- **Product Page:** https://products.lunarparadox.com/skill-toggle-context-governor
+- **Organization:** [Lunar Paradox](https://github.com/Lunar-Paradox) · [lunarparadox.com](https://lunarparadox.com)
+
 ## License
 
-Apache-2.0
+Apache-2.0 — A component of the [Lunar Paradox](https://lunarparadox.com) applied systems & graphics laboratory. Engineered by [n1khy](https://github.com/n1khy).
