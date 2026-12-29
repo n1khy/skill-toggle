@@ -1,10 +1,10 @@
 """
-Universal, reversible on-demand skill manager for AI coding agents.
+Universal, reversible on-demand skill manager & context-budget governor for AI coding agents.
 
 Auto-discovers installed skill roots across harnesses, parses each skill's
-SKILL.md frontmatter dynamically for keyword matching, measures estimated
-per-turn context overhead, diagnoses broken links/duplicates, and parks unused
-skills in a reversible vault. Zero external dependencies.
+SKILL.md frontmatter dynamically, measures per-turn token overhead, enforces
+hard token budgets, saves/loads context presets, and diagnoses broken links.
+Zero external dependencies.
 """
 
 from __future__ import annotations
@@ -52,6 +52,7 @@ STOP_WORDS = frozenset({
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._+-]*")
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
+SAFE_PRESET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,10 @@ def default_vault_dir(home: Path) -> Path:
     if env:
         return Path(env).expanduser()
     return home / ".skill-toggle" / "parked"
+
+
+def default_presets_dir(vault: Path) -> Path:
+    return vault.parent / "presets"
 
 
 def discover_roots(
@@ -166,7 +171,6 @@ def parse_skill_md(skill_dir: Path) -> Tuple[str, str, bool, int]:
             elif k == "description" and v:
                 description = v
 
-    # Agents typically inject name + description + path per skill every turn
     prompt_line = f"{name} ({skill_dir}): {description}\n"
     return name, description, True, len(prompt_line.encode("utf-8"))
 
@@ -201,6 +205,18 @@ def scan_skills(roots: Sequence[SkillRoot]) -> List[SkillMeta]:
     return skills
 
 
+def unique_live_weights(roots: Sequence[SkillRoot]) -> Dict[str, int]:
+    """Map each unique live skill name to its largest estimated prompt_bytes."""
+    live_by_name: Dict[str, int] = {}
+    for s in scan_skills(roots):
+        if s.state != "live":
+            continue
+        if s.is_symlink and not s.path.exists():
+            continue
+        live_by_name[s.name] = max(live_by_name.get(s.name, 0), s.prompt_bytes)
+    return live_by_name
+
+
 def estimate_context_metrics(roots: Sequence[SkillRoot]) -> Dict[str, object]:
     """Estimate per-turn system-prompt overhead across unique live vs. parked skills."""
     live_by_name: Dict[str, int] = {}
@@ -221,7 +237,6 @@ def estimate_context_metrics(roots: Sequence[SkillRoot]) -> Dict[str, object]:
     total_bytes = live_bytes + parked_bytes
     saved_pct = round((parked_bytes / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
 
-    # Rough ~4 bytes/token heuristic (clearly labeled as an estimate)
     return {
         "unique_live": len(live_by_name),
         "unique_parked": len([n for n in parked_by_name if n not in live_by_name]),
@@ -230,6 +245,51 @@ def estimate_context_metrics(roots: Sequence[SkillRoot]) -> Dict[str, object]:
         "est_live_tokens": round(live_bytes / 4),
         "est_parked_tokens": round(parked_bytes / 4),
         "saved_percent": saved_pct,
+    }
+
+
+def top_heaviest_skills(roots: Sequence[SkillRoot], limit: int = 15) -> List[Dict[str, object]]:
+    live = unique_live_weights(roots)
+    ranked = sorted(live.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return [
+        {"name": name, "bytes": b, "est_tokens": round(b / 4)}
+        for name, b in ranked
+    ]
+
+
+def plan_budget_parks(
+    roots: Sequence[SkillRoot],
+    max_tokens: int,
+    keep: Sequence[str] = (),
+) -> Dict[str, object]:
+    """Select heaviest non-protected, non-kept live skills to park until under max_tokens."""
+    if max_tokens < 0:
+        raise ValueError("max_tokens must be >= 0")
+
+    keep_set = set(PROTECTED_SKILLS) | set(keep)
+    live = unique_live_weights(roots)
+    current_bytes = sum(live.values())
+    target_bytes = max_tokens * 4
+
+    to_park: List[Dict[str, object]] = []
+    if current_bytes > target_bytes:
+        candidates = [
+            (name, b) for name, b in live.items() if name not in keep_set
+        ]
+        # Park heaviest first to reach budget with the fewest disabled skills
+        candidates.sort(key=lambda kv: (-kv[1], kv[0]))
+        for name, b in candidates:
+            if current_bytes <= target_bytes:
+                break
+            to_park.append({"name": name, "bytes": b, "est_tokens": round(b / 4)})
+            current_bytes -= b
+
+    return {
+        "max_tokens": max_tokens,
+        "est_tokens_before": round(sum(live.values()) / 4),
+        "est_tokens_after": round(current_bytes / 4),
+        "fits_budget": current_bytes <= target_bytes,
+        "to_park": to_park,
     }
 
 
@@ -425,10 +485,68 @@ def toggle_targets(
     }
 
 
+def _preset_path(presets_dir: Path, name: str) -> Path:
+    if not SAFE_PRESET_RE.match(name):
+        raise ValueError(f"Invalid preset name: {name!r}")
+    return presets_dir / f"{name}.json"
+
+
+def save_preset(roots: Sequence[SkillRoot], presets_dir: Path, name: str) -> Dict[str, object]:
+    path = _preset_path(presets_dir, name)
+    presets_dir.mkdir(parents=True, exist_ok=True)
+    live_names = sorted(unique_live_weights(roots).keys())
+    data = {"name": name, "live_skills": live_names}
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return {"saved": name, "path": str(path), "count": len(live_names)}
+
+
+def list_presets(presets_dir: Path) -> List[Dict[str, object]]:
+    if not presets_dir.exists():
+        return []
+    out: List[Dict[str, object]] = []
+    for p in sorted(presets_dir.glob("*.json")):
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            skills = raw.get("live_skills", [])
+            if isinstance(skills, list):
+                out.append({"name": p.stem, "count": len(skills)})
+        except (OSError, json.JSONDecodeError):
+            continue
+    return out
+
+
+def load_preset(
+    roots: Sequence[SkillRoot],
+    vault: Path,
+    presets_dir: Path,
+    name: str,
+    custom_packs: Dict[str, List[str]],
+    dry_run: bool = False,
+) -> Dict[str, object]:
+    path = _preset_path(presets_dir, name)
+    if not path.is_file():
+        raise FileNotFoundError(f"Preset not found: {name!r}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    desired = set(raw.get("live_skills", [])) | set(PROTECTED_SKILLS)
+
+    current_live = set(unique_live_weights(roots).keys())
+    to_disable = sorted(current_live - desired)
+    to_enable = sorted(desired - current_live)
+
+    dis_res = toggle_targets(roots, vault, to_disable, "disable", custom_packs, dry_run=dry_run)
+    en_res = toggle_targets(roots, vault, to_enable, "enable", custom_packs, dry_run=dry_run)
+    return {
+        "preset": name,
+        "dry_run": dry_run,
+        "parked_count": dis_res["count"],
+        "enabled_count": en_res["count"],
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="skill-toggle",
-        description="Universal, reversible on-demand skill manager for AI coding agents.",
+        description="Universal context-budget governor & on-demand skill manager for AI coding agents.",
     )
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     parser.add_argument("--vault", type=Path, help="Override parked vault directory")
@@ -443,6 +561,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_status = sub.add_parser("status", help="Show roots, live/parked counts, estimated tokens, and plugins")
     p_status.set_defaults(cmd="status")
+
+    p_top = sub.add_parser("top", help="Rank the heaviest live skills by estimated tokens/turn")
+    p_top.add_argument("--limit", type=int, default=15)
+    p_top.set_defaults(cmd="top")
+
+    p_budget = sub.add_parser("budget", help="Park heaviest skills to fit under a token budget")
+    p_budget.add_argument("--max-tokens", type=int, required=True)
+    p_budget.add_argument("--keep", action="append", default=[], help="Skill name to always keep live")
+    p_budget.add_argument("--apply", action="store_true", help="Park selected skills to meet budget")
+    p_budget.add_argument("--dry-run", action="store_true")
+    p_budget.set_defaults(cmd="budget")
+
+    p_preset = sub.add_parser("preset", help="Save, list, or load named context presets")
+    p_preset.add_argument("action", choices=["save", "list", "load"])
+    p_preset.add_argument("name", nargs="?")
+    p_preset.add_argument("--dry-run", action="store_true")
+    p_preset.set_defaults(cmd="preset")
 
     p_list = sub.add_parser("list", help="List discovered skills (live and parked)")
     p_list.add_argument("--state", choices=["live", "parked", "all"], default="all")
@@ -473,6 +608,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     home = Path.home()
     vault = args.vault.expanduser() if args.vault else default_vault_dir(home)
+    presets_dir = default_presets_dir(vault)
     roots = discover_roots(home=home, vault=vault, explicit_roots=args.roots)
     custom_packs = load_custom_packs(home=home)
 
@@ -518,6 +654,73 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             top = ", ".join(f"{n}:{c}" for n, c in p_items[:6])
             print(f"\nPlugins (read-only): {p_total} skills across {len(p_items)} plugins")
             print(f"  Heaviest: {top}")
+        return 0
+
+    if args.cmd == "top":
+        rows = top_heaviest_skills(roots, limit=args.limit)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        print(f"Top {len(rows)} heaviest live skills (estimated tokens/turn):")
+        for item in rows:
+            print(f"  ~{item['est_tokens']:4d} tok  ({item['bytes']:5d} B)  {item['name']}")
+        return 0
+
+    if args.cmd == "budget":
+        plan = plan_budget_parks(roots, max_tokens=args.max_tokens, keep=args.keep)
+        if args.apply and plan["to_park"]:
+            names = [item["name"] for item in plan["to_park"]]  # type: ignore[index]
+            plan["applied"] = toggle_targets(
+                roots, vault, names, "disable", custom_packs, dry_run=args.dry_run
+            )
+        if args.json:
+            print(json.dumps(plan, indent=2))
+            return 0
+        print(
+            f"Budget: ~{plan['max_tokens']:,} tokens | "
+            f"Before: ~{plan['est_tokens_before']:,} | "
+            f"After: ~{plan['est_tokens_after']:,} | "
+            f"Fits: {'YES' if plan['fits_budget'] else 'NO'}"
+        )
+        to_park = plan["to_park"]  # type: ignore[assignment]
+        if not to_park:
+            print("Already within budget.")
+            return 0
+        print(f"Skills to park ({len(to_park)}):")
+        for item in to_park[:20]:
+            print(f"  ~{item['est_tokens']:4d} tok  {item['name']}")
+        if len(to_park) > 20:
+            print(f"  ... ({len(to_park) - 20} more)")
+        if args.apply:
+            prefix = "[dry-run] " if args.dry_run else ""
+            applied = plan["applied"]  # type: ignore[index]
+            print(f"{prefix}Parked {applied['count']} skill instance(s).")  # type: ignore[index]
+        return 0
+
+    if args.cmd == "preset":
+        if args.action == "list":
+            items = list_presets(presets_dir)
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print("No presets saved yet.")
+                return 0
+            for item in items:
+                print(f"  {item['name']:24s} ({item['count']} live skills)")
+            return 0
+        if not args.name:
+            parser.error("preset name is required for save/load")
+        if args.action == "save":
+            res = save_preset(roots, presets_dir, args.name)
+            print(json.dumps(res, indent=2) if args.json else f"Saved preset '{res['saved']}' ({res['count']} live skills).")
+            return 0
+        res = load_preset(roots, vault, presets_dir, args.name, custom_packs, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        prefix = "[dry-run] " if args.dry_run else ""
+        print(f"{prefix}Loaded preset '{res['preset']}': enabled {res['enabled_count']}, parked {res['parked_count']}.")
         return 0
 
     if args.cmd == "list":

@@ -1,17 +1,19 @@
 # skill-toggle
 
-Universal, zero-dependency, reversible on-demand skill manager for AI coding agents (**Antigravity, Claude Code, Cursor, Codex, OpenCode**).
+**`skills` / `gh skill` install agent skills. `skill-toggle` governs their context budget.**
 
-Too many installed skills overflow your agent's context window and waste tokens every turn. `skill-toggle` parks unused skills in a local vault and enables only the ones a task needs — **never deleting files** and **working with any skill on any machine**.
+Universal, zero-dependency, reversible context-budget governor & on-demand skill manager for AI coding agents (**Antigravity, Claude Code, Cursor, Codex, OpenCode**).
+
+Too many installed skills silently burn thousands of tokens every turn and degrade agent focus. `skill-toggle` measures overhead, enforces hard token budgets, saves named presets, and parks unused skills reversibly — **never deleting files**.
 
 ## Features
 
-- **Zero hardcoded skill lists:** Reads each skill's own `SKILL.md` frontmatter (`name` + `description`) dynamically to match tasks.
-- **Multi-harness auto-discovery:** Automatically detects whichever roots exist (`~/.gemini/config/skills`, `~/.agents/skills`, `~/.claude/skills`, `~/.cursor/skills`, `~/.codex/skills`, `~/.opencode/skills`) — or pass `--root` / `SKILL_TOGGLE_ROOTS`.
-- **Reversible & safe:** Moves between live roots and `~/.skill-toggle/parked/` with `fcntl` file locking, symlink-safe ordering, dangling-symlink checks, and `--dry-run`.
-- **Agent-friendly:** Add `--json` to any command for structured output.
-- **Optional custom packs:** Define your own pack globs in `~/.config/skill-toggle/packs.json`.
-- **Pure Python 3.10+ stdlib** — zero runtime dependencies.
+- **Context profiler (`top`):** Ranks the heaviest live skills by estimated tokens/turn.
+- **Hard token budget (`budget`):** Parks the heaviest non-kept skills until prompt overhead fits under `--max-tokens`.
+- **Context presets (`preset`):** Save and switch between named skill sets (`frontend`, `minimal`, `full`) in milliseconds.
+- **Dynamic `SKILL.md` matching (`auto`):** Reads each skill's own frontmatter with zero hardcoded skill lists.
+- **Health audit (`doctor --fix`):** Finds duplicate real copies, missing `SKILL.md`, and safely removes dangling symlinks.
+- **Multi-harness & safe:** Auto-discovers `~/.gemini/config/skills`, `~/.agents/skills`, `~/.claude/skills`, `~/.cursor/skills`, `~/.codex/skills`, `~/.opencode/skills`; pure Python 3.10+ stdlib; `fcntl` locking with Windows fallback; `--dry-run` & `--json` on every command.
 
 ## Install
 
@@ -22,43 +24,33 @@ pip install -e .
 ## Usage
 
 ```bash
-# Show discovered roots, live/parked counts, estimated tokens/turn, and plugins
+# Overview: roots, live/parked counts, estimated tokens/turn, and plugins
 skill-toggle status
 
-# Audit dangling symlinks, duplicate real copies, and missing SKILL.md
-skill-toggle doctor
-skill-toggle doctor --fix    # safely removes dangling symlinks only
+# Find the heaviest skills eating your context window
+skill-toggle top --limit 10
 
-# List all discovered skills (live and parked)
-skill-toggle list
+# Enforce a hard token budget (preview first, then --apply)
+skill-toggle budget --max-tokens 3000
+skill-toggle budget --max-tokens 3000 --keep my-core-skill --apply
 
-# Dynamically match skills from any task description using SKILL.md metadata
-skill-toggle auto "optimize postgres queries and indexes"
+# Save and switch context presets
+skill-toggle preset save full
+skill-toggle preset load full
+
+# Dynamically match skills from any task description
 skill-toggle auto "optimize postgres queries and indexes" --apply
 
-# Park or restore specific skills, custom packs, or all non-protected skills
+# Audit and fix dangling symlinks / duplicates
+skill-toggle doctor
+skill-toggle doctor --fix
+
+# Park or restore manually
 skill-toggle disable all --dry-run
-skill-toggle disable my-heavy-skill
-skill-toggle enable my-heavy-skill
-
-# Structured output for scripts / agents
-skill-toggle --json status
+skill-toggle enable my-skill
 ```
 
-## Optional Pre-Session Shell Wrapper
-
-If you want automatic pack activation before launching a CLI agent:
-
-```bash
-# Example helper in ~/.bashrc or ~/.zshrc
-ask-with() {
-  local task="$1"; shift
-  skill-toggle auto "$task" --apply
-  "$@"
-}
-```
-
-## Custom Packs (Optional)
+## Optional Custom Packs
 
 Create `~/.config/skill-toggle/packs.json`:
 
@@ -69,18 +61,20 @@ Create `~/.config/skill-toggle/packs.json`:
 }
 ```
 
-Then run `skill-toggle disable game-dev` or `skill-toggle enable game-dev`.
+## Optional Pre-Session Shell Wrapper
+
+```bash
+ask-with() {
+  local task="$1"; shift
+  skill-toggle auto "$task" --apply
+  "$@"
+}
+```
 
 ## Caveats
 
-- Most agents scan skill directories at session start or reload. `skill-toggle` updates disk immediately; newly enabled/parked skills take full effect on the next session reload.
+- Most agents scan skill directories at session start or reload. `skill-toggle` updates disk immediately; changes take full effect on the next session reload.
 - `skill-toggle` does not modify built-in skills or plugins.
-
-## Development
-
-```bash
-pytest -v
-```
 
 ## License
 

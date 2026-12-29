@@ -6,10 +6,15 @@ from pathlib import Path
 from skill_toggle.cli import (
     discover_roots,
     estimate_context_metrics,
+    list_presets,
+    load_preset,
     match_skills,
     parse_skill_md,
+    plan_budget_parks,
     run_doctor,
+    save_preset,
     toggle_targets,
+    top_heaviest_skills,
 )
 
 
@@ -152,3 +157,40 @@ def test_context_metrics_and_doctor(tmp_path: Path) -> None:
     fixed = run_doctor(roots, fix=True)
     assert str(dead_link) in fixed["removed_symlinks"]
     assert not dead_link.is_symlink()
+
+
+def test_top_budget_and_presets(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "skills"
+    vault = tmp_path / "vault"
+    presets = tmp_path / "presets"
+
+    make_skill(skills_dir, "tiny", "Small.")
+    make_skill(skills_dir, "huge", "H " * 200)
+    make_skill(skills_dir, "medium", "M " * 80)
+    make_skill(skills_dir, "skill-toggle", "Protected.")
+
+    roots = discover_roots(vault=vault, explicit_roots=[skills_dir])
+
+    top = top_heaviest_skills(roots, limit=2)
+    assert top[0]["name"] == "huge"
+    assert len(top) == 2
+
+    # Save preset containing all 4 live skills
+    saved = save_preset(roots, presets, "full")
+    assert saved["count"] == 4
+    assert list_presets(presets) == [{"name": "full", "count": 4}]
+
+    # Enforce tight token budget while keeping 'huge' protected
+    plan = plan_budget_parks(roots, max_tokens=150, keep=["huge"])
+    parked_names = [item["name"] for item in plan["to_park"]]
+    assert "huge" not in parked_names
+    assert "skill-toggle" not in parked_names
+    assert "medium" in parked_names
+
+    # Apply disable and restore via preset
+    toggle_targets(roots, vault, ["huge", "medium"], "disable", {})
+    assert not (skills_dir / "huge").exists()
+    res = load_preset(roots, vault, presets, "full", {})
+    assert res["enabled_count"] == 2
+    assert (skills_dir / "huge").exists()
+    assert (skills_dir / "medium").exists()

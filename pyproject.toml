@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skill-toggle"
-version = "0.2.0"
-description = "Universal, reversible on-demand skill manager for AI coding agents (Antigravity, Claude Code, Cursor, Codex, OpenCode)."
+version = "0.3.0"
+description = "Context-budget governor & reversible on-demand skill manager for AI coding agents."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
