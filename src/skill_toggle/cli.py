@@ -1,0 +1,486 @@
+"""
+Universal, reversible on-demand skill manager for AI coding agents.
+
+Auto-discovers installed skill roots across harnesses, parses each skill's
+SKILL.md frontmatter dynamically for keyword matching, and parks unused skills
+in a reversible vault so agent context stays lean. Zero external dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+
+try:
+    import fcntl  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
+
+PROTECTED_SKILLS = frozenset({"skill-toggle"})
+
+DEFAULT_ROOT_CANDIDATES: Tuple[Tuple[str, str], ...] = (
+    ("antigravity", ".gemini/config/skills"),
+    ("agents", ".agents/skills"),
+    ("claude", ".claude/skills"),
+    ("cursor", ".cursor/skills"),
+    ("codex", ".codex/skills"),
+    ("opencode", ".opencode/skills"),
+)
+
+DEFAULT_PLUGIN_DIRS: Tuple[str, ...] = (
+    ".gemini/config/plugins",
+)
+
+STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "for",
+    "from", "get", "has", "have", "how", "i", "in", "into", "is", "it",
+    "its", "me", "my", "need", "new", "not", "of", "on", "or", "our",
+    "out", "run", "set", "skill", "skills", "some", "that", "the", "their",
+    "this", "to", "use", "used", "using", "want", "when", "with", "you",
+    "your", "all", "any", "but", "only", "also", "more", "than", "then",
+})
+
+TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._+-]*")
+FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class SkillRoot:
+    label: str
+    live_dir: Path
+    parked_dir: Path
+
+
+@dataclass(frozen=True)
+class SkillMeta:
+    name: str
+    description: str
+    root_label: str
+    state: str  # "live" or "parked"
+    path: Path
+    is_symlink: bool
+
+
+def default_vault_dir(home: Path) -> Path:
+    env = os.environ.get("SKILL_TOGGLE_VAULT")
+    if env:
+        return Path(env).expanduser()
+    return home / ".skill-toggle" / "parked"
+
+
+def discover_roots(
+    home: Optional[Path] = None,
+    vault: Optional[Path] = None,
+    explicit_roots: Optional[Sequence[Path]] = None,
+) -> List[SkillRoot]:
+    base_home = home or Path.home()
+    vault_root = vault or default_vault_dir(base_home)
+
+    if explicit_roots:
+        return [
+            SkillRoot(
+                label=p.name or f"root-{idx}",
+                live_dir=p,
+                parked_dir=vault_root / (p.name or f"root-{idx}"),
+            )
+            for idx, p in enumerate(explicit_roots)
+        ]
+
+    env_roots = os.environ.get("SKILL_TOGGLE_ROOTS")
+    if env_roots:
+        paths = [Path(item).expanduser() for item in env_roots.split(os.pathsep) if item.strip()]
+        return [
+            SkillRoot(
+                label=f"custom-{idx}-{p.name}",
+                live_dir=p,
+                parked_dir=vault_root / f"custom-{idx}-{p.name}",
+            )
+            for idx, p in enumerate(paths)
+        ]
+
+    roots: List[SkillRoot] = []
+    for label, rel in DEFAULT_ROOT_CANDIDATES:
+        live = base_home / rel
+        parked = vault_root / label
+        if live.exists() or parked.exists():
+            roots.append(SkillRoot(label=label, live_dir=live, parked_dir=parked))
+    return roots
+
+
+def load_custom_packs(home: Optional[Path] = None) -> Dict[str, List[str]]:
+    base_home = home or Path.home()
+    cfg = Path(os.environ.get("SKILL_TOGGLE_PACKS", "")) if os.environ.get("SKILL_TOGGLE_PACKS") else (
+        base_home / ".config" / "skill-toggle" / "packs.json"
+    )
+    if not cfg.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    packs: Dict[str, List[str]] = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, list):
+            packs[key] = [str(item) for item in val if isinstance(item, str)]
+    return packs
+
+
+def parse_skill_md(skill_dir: Path) -> Tuple[str, str]:
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.is_file():
+        return skill_dir.name, ""
+    try:
+        text = skill_md.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return skill_dir.name, ""
+
+    name = skill_dir.name
+    description = ""
+    match = FRONTMATTER_RE.match(text)
+    if match:
+        for line in match.group(1).splitlines():
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            k = k.strip().lower()
+            v = v.strip().strip('"').strip("'")
+            if k == "name" and v:
+                name = v
+            elif k == "description" and v:
+                description = v
+    return name, description
+
+
+def list_entries(directory: Path) -> List[Path]:
+    if not directory.exists():
+        return []
+    return sorted(e for e in directory.iterdir() if e.is_symlink() or e.is_dir())
+
+
+def scan_skills(roots: Sequence[SkillRoot]) -> List[SkillMeta]:
+    skills: List[SkillMeta] = []
+    for root in roots:
+        for state, directory in (("live", root.live_dir), ("parked", root.parked_dir)):
+            for entry in list_entries(directory):
+                if entry.is_symlink() and not entry.exists():
+                    name, desc = entry.name, ""
+                else:
+                    name, desc = parse_skill_md(entry)
+                skills.append(
+                    SkillMeta(
+                        name=entry.name or name,
+                        description=desc,
+                        root_label=root.label,
+                        state=state,
+                        path=entry,
+                        is_symlink=entry.is_symlink(),
+                    )
+                )
+    return skills
+
+
+def tokenize(text: str) -> List[str]:
+    return [t for t in TOKEN_RE.findall(text.lower()) if len(t) >= 2 and t not in STOP_WORDS]
+
+
+def score_skill_match(query_tokens: Sequence[str], skill_name: str, description: str) -> int:
+    if not query_tokens:
+        return 0
+    name_tokens = set(tokenize(skill_name.replace("-", " ").replace("_", " ")))
+    desc_tokens = set(tokenize(description))
+    score = 0
+    seen = set()
+    for qt in query_tokens:
+        if qt in seen:
+            continue
+        seen.add(qt)
+        if qt in name_tokens:
+            score += 4
+        elif qt in desc_tokens:
+            score += 1
+    return score
+
+
+def match_skills(
+    roots: Sequence[SkillRoot],
+    query: str,
+    min_score: int = 2,
+    limit: int = 12,
+) -> List[Tuple[int, str]]:
+    query_tokens = tokenize(query)
+    if not query_tokens:
+        return []
+
+    best_by_name: Dict[str, int] = {}
+    for s in scan_skills(roots):
+        if s.name in PROTECTED_SKILLS:
+            continue
+        sc = score_skill_match(query_tokens, s.name, s.description)
+        if sc >= min_score and sc > best_by_name.get(s.name, 0):
+            best_by_name[s.name] = sc
+
+    ranked = sorted(best_by_name.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return [(score, name) for name, score in ranked]
+
+
+def matches_pattern(name: str, patterns: Sequence[str]) -> bool:
+    for pat in patterns:
+        if pat.endswith("*"):
+            if name.startswith(pat[:-1]):
+                return True
+        elif pat.endswith("-"):
+            if name.startswith(pat):
+                return True
+        elif name == pat:
+            return True
+    return False
+
+
+def resolve_target_entries(
+    target: str,
+    directory: Path,
+    custom_packs: Dict[str, List[str]],
+) -> List[Path]:
+    entries = list_entries(directory)
+    if target == "all":
+        return [e for e in entries if e.name not in PROTECTED_SKILLS]
+    if target in custom_packs:
+        pats = custom_packs[target]
+        return [e for e in entries if matches_pattern(e.name, pats) and e.name not in PROTECTED_SKILLS]
+    return [e for e in entries if e.name == target and e.name not in PROTECTED_SKILLS]
+
+
+def move_entry(src: Path, dst: Path, dry_run: bool) -> bool:
+    if dst.exists() or dst.is_symlink():
+        return False
+    if dry_run:
+        return True
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    return True
+
+
+def count_dangling(directory: Path) -> int:
+    if not directory.exists():
+        return 0
+    return sum(1 for e in directory.iterdir() if e.is_symlink() and not e.exists())
+
+
+def plugin_summary(home: Path) -> Tuple[int, List[Tuple[str, int]]]:
+    items: List[Tuple[str, int]] = []
+    total = 0
+    for rel in DEFAULT_PLUGIN_DIRS:
+        p_root = home / rel
+        if not p_root.exists():
+            continue
+        for p in sorted(p_root.iterdir()):
+            if not p.is_dir():
+                continue
+            sdir = p / "skills"
+            cnt = len(list_entries(sdir)) if sdir.exists() else 0
+            if cnt:
+                total += cnt
+                items.append((p.name, cnt))
+    items.sort(key=lambda x: -x[1])
+    return total, items
+
+
+@contextmanager
+def vault_lock(vault: Path) -> Iterator[None]:
+    vault.mkdir(parents=True, exist_ok=True)
+    lock_path = vault / ".lock"
+    with lock_path.open("w", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def toggle_targets(
+    roots: Sequence[SkillRoot],
+    vault: Path,
+    targets: Sequence[str],
+    direction: str,
+    custom_packs: Dict[str, List[str]],
+    dry_run: bool = False,
+) -> Dict[str, object]:
+    moved: List[Dict[str, str]] = []
+    ordered = list(roots) if direction == "disable" else list(reversed(roots))
+
+    with vault_lock(vault):
+        for target in targets:
+            for root in ordered:
+                src_dir = root.live_dir if direction == "disable" else root.parked_dir
+                dst_dir = root.parked_dir if direction == "disable" else root.live_dir
+                for entry in resolve_target_entries(target, src_dir, custom_packs):
+                    if move_entry(entry, dst_dir / entry.name, dry_run=dry_run):
+                        moved.append({"root": root.label, "skill": entry.name})
+
+    dangling = {
+        root.label: count_dangling(root.live_dir)
+        for root in roots
+        if count_dangling(root.live_dir) > 0
+    } if not dry_run else {}
+
+    return {
+        "action": direction,
+        "targets": list(targets),
+        "dry_run": dry_run,
+        "count": len(moved),
+        "moved": moved,
+        "dangling_symlinks": dangling,
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="skill-toggle",
+        description="Universal, reversible on-demand skill manager for AI coding agents.",
+    )
+    parser.add_argument("--json", action="store_true", help="Output structured JSON")
+    parser.add_argument("--vault", type=Path, help="Override parked vault directory")
+    parser.add_argument(
+        "--root",
+        action="append",
+        dest="roots",
+        type=Path,
+        help="Explicit skill root directory (repeatable)",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="Show discovered roots, live/parked counts, and plugins")
+    p_status.set_defaults(cmd="status")
+
+    p_list = sub.add_parser("list", help="List discovered skills (live and parked)")
+    p_list.add_argument("--state", choices=["live", "parked", "all"], default="all")
+    p_list.set_defaults(cmd="list")
+
+    p_en = sub.add_parser("enable", help="Enable one or more skills, custom packs, or 'all'")
+    p_en.add_argument("targets", nargs="+")
+    p_en.add_argument("--dry-run", action="store_true")
+    p_en.set_defaults(cmd="enable")
+
+    p_dis = sub.add_parser("disable", help="Park one or more skills, custom packs, or 'all'")
+    p_dis.add_argument("targets", nargs="+")
+    p_dis.add_argument("--dry-run", action="store_true")
+    p_dis.set_defaults(cmd="disable")
+
+    p_auto = sub.add_parser("auto", help="Match skills dynamically via SKILL.md frontmatter")
+    p_auto.add_argument("text", nargs="+")
+    p_auto.add_argument("--apply", action="store_true", help="Enable matched skills")
+    p_auto.add_argument("--min-score", type=int, default=2)
+    p_auto.add_argument("--limit", type=int, default=12)
+    p_auto.add_argument("--dry-run", action="store_true")
+    p_auto.set_defaults(cmd="auto")
+
+    args = parser.parse_args(argv)
+    home = Path.home()
+    vault = args.vault.expanduser() if args.vault else default_vault_dir(home)
+    roots = discover_roots(home=home, vault=vault, explicit_roots=args.roots)
+    custom_packs = load_custom_packs(home=home)
+
+    if args.cmd == "status":
+        rows = []
+        for root in roots:
+            rows.append({
+                "root": root.label,
+                "path": str(root.live_dir),
+                "live": len(list_entries(root.live_dir)),
+                "parked": len(list_entries(root.parked_dir)),
+                "dangling": count_dangling(root.live_dir),
+            })
+        p_total, p_items = plugin_summary(home)
+        payload = {
+            "vault": str(vault),
+            "roots": rows,
+            "custom_packs": sorted(custom_packs.keys()),
+            "plugins": {"total_skills": p_total, "count": len(p_items), "top": p_items[:6]},
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+            return 0
+        print(f"Vault: {vault}")
+        print("\nRoots:")
+        for r in rows:
+            warn = f" | dangling: {r['dangling']}" if r["dangling"] else ""
+            print(f"  {r['root']:12s} | live: {r['live']:3d} | parked: {r['parked']:3d}{warn}")
+        if custom_packs:
+            print(f"\nCustom packs: {', '.join(sorted(custom_packs))}")
+        if p_total:
+            top = ", ".join(f"{n}:{c}" for n, c in p_items[:6])
+            print(f"\nPlugins (read-only): {p_total} skills across {len(p_items)} plugins")
+            print(f"  Heaviest: {top}")
+        return 0
+
+    if args.cmd == "list":
+        skills = [s for s in scan_skills(roots) if args.state == "all" or s.state == args.state]
+        if args.json:
+            print(json.dumps([
+                {"name": s.name, "state": s.state, "root": s.root_label, "symlink": s.is_symlink}
+                for s in skills
+            ], indent=2))
+            return 0
+        for s in skills:
+            sym = " (symlink)" if s.is_symlink else ""
+            print(f"  [{s.state:6s}] {s.root_label:12s} {s.name}{sym}")
+        return 0
+
+    if args.cmd in ("enable", "disable"):
+        result = toggle_targets(roots, vault, args.targets, args.cmd, custom_packs, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(result, indent=2))
+            return 0
+        verb = ("Would enable" if args.cmd == "enable" else "Would park") if args.dry_run else (
+            "Enabled" if args.cmd == "enable" else "Parked"
+        )
+        prefix = "[dry-run] " if args.dry_run else ""
+        print(f"{prefix}{verb} {result['count']} skill instance(s).")
+        if result["dangling_symlinks"]:
+            print(f"Warning: dangling symlinks detected: {result['dangling_symlinks']}")
+        return 0
+
+    if args.cmd == "auto":
+        query = " ".join(args.text)
+        matches = match_skills(roots, query, min_score=args.min_score, limit=args.limit)
+        payload = {
+            "query": query,
+            "matches": [{"score": sc, "name": nm} for sc, nm in matches],
+        }
+        if args.apply and matches:
+            names = [nm for _, nm in matches]
+            payload["applied"] = toggle_targets(
+                roots, vault, names, "enable", custom_packs, dry_run=args.dry_run
+            )
+        if args.json:
+            print(json.dumps(payload, indent=2))
+            return 0
+        if not matches:
+            print("No matching skills found.")
+            return 0
+        print("Matched skills:")
+        for sc, nm in matches:
+            print(f"  {nm:36s} (score {sc})")
+        if args.apply:
+            applied = payload["applied"]  # type: ignore[index]
+            prefix = "[dry-run] " if args.dry_run else ""
+            print(f"{prefix}Enabled {applied['count']} matched skill instance(s).")  # type: ignore[index]
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
