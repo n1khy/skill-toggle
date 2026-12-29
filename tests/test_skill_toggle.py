@@ -207,3 +207,7 @@ def test_idf_ranking_filters_noise(tmp_path: Path) -> None:
     matches = match_skills(roots, "custom glsl webgpu shader in threejs")
     names = [nm for _, nm in matches]
     assert names == ["threejs-shaders"]
+
+    # Out-of-domain query matching only 1 incidental description word must return empty
+    make_skill(skills_dir, "single-word-noise", "Helper for debugging unrelated 3D geometry.")
+    assert match_skills(roots, "debug race condition in python asyncio server") == []

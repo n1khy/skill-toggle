@@ -19,13 +19,13 @@ Too many installed skills silently burn thousands of tokens every turn and degra
 
 Real A/B dogfood run — **no tool (`142` skills, `~12,024` est. tokens/turn)** vs. **`skill-toggle focus --apply`** (full methodology & failure notes in [BENCHMARKS.md](BENCHMARKS.md)):
 
-| Scenario | Live Skills | Est. Tokens/Turn | Saved | 25-Turn Savings | Switch Time |
+| Scenario | Live Skills | Est. Tokens/Turn | Metadata Saved | 25-Turn Savings | Switch Time |
 |---|---:|---:|---:|---:|---:|
-| WebGPU / Three.js | 142 → 12 | 12,024 → 1,106 | **90.8%** | ~272,950 tok | 164.8 ms |
-| Frontend / GSAP | 142 → 9 | 12,024 → 824 | **93.1%** | ~280,000 tok | 64.7 ms |
-| Unreal + Blender | 142 → 10 | 12,024 → 877 | **92.7%** | ~278,675 tok | 63.5 ms |
-| Out-of-domain Python | 142 → 3 | 12,024 → 313 | **97.4%** | ~292,775 tok | 53.8 ms |
-| `preset load full` (restore) | 142 | 12,024 (`48,098 B`) | exact match | — | 148.1 ms |
+| WebGPU / Three.js | 142 → 12 | 12,024 → 1,106 | **90.8%** | ~272,950 tok | 167.1 ms |
+| Frontend / GSAP | 142 → 9 | 12,024 → 824 | **93.1%** | ~280,000 tok | 65.3 ms |
+| Unreal + Blender | 142 → 10 | 12,024 → 877 | **92.7%** | ~278,675 tok | 68.4 ms |
+| Out-of-domain Python | 142 → 1 | 12,024 → 54 | **99.6%** | ~299,250 tok | 56.1 ms |
+| `preset load full` (restore) | 142 | 12,024 (`48,098 B`) | exact match | — | 152.8 ms |
 
 ## Install
 

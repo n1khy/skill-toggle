@@ -361,13 +361,20 @@ def match_skills(
     for name in by_name:
         nt = name_tok_map[name]
         dt = desc_tok_map[name]
+        name_hits = 0
+        desc_hits = 0
         raw = 0.0
         for qt in unique_qt:
             idf = math.log((doc_count + 1.0) / (df.get(qt, 0) + 1.0)) + 1.0
             if qt in nt:
+                name_hits += 1
                 raw += 3.0 * idf
             elif qt in dt:
+                desc_hits += 1
                 raw += 1.0 * idf
+        # Multi-token corroboration: require a name match OR >=2 distinct description hits
+        if name_hits == 0 and desc_hits < 2:
+            continue
         if raw >= min_score:
             scored.append((raw, name))
 
