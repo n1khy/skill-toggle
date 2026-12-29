@@ -318,23 +318,67 @@ def score_skill_match(query_tokens: Sequence[str], skill_name: str, description:
 def match_skills(
     roots: Sequence[SkillRoot],
     query: str,
-    min_score: int = 2,
+    min_score: float = 4.5,
     limit: int = 12,
+    relative_cutoff: float = 0.35,
 ) -> List[Tuple[int, str]]:
+    """Rank skills dynamically using name boost + IDF-weighted description overlap."""
+    import math
+
     query_tokens = tokenize(query)
     if not query_tokens:
         return []
 
-    best_by_name: Dict[str, int] = {}
-    for s in scan_skills(roots):
-        if s.name in PROTECTED_SKILLS:
-            continue
-        sc = score_skill_match(query_tokens, s.name, s.description)
-        if sc >= min_score and sc > best_by_name.get(s.name, 0):
-            best_by_name[s.name] = sc
+    skills = [
+        s for s in scan_skills(roots)
+        if s.name not in PROTECTED_SKILLS and not (s.is_symlink and not s.path.exists())
+    ]
+    if not skills:
+        return []
 
-    ranked = sorted(best_by_name.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
-    return [(score, name) for name, score in ranked]
+    # Deduplicate by skill name (prefer richer description)
+    by_name: Dict[str, str] = {}
+    for s in skills:
+        prev = by_name.get(s.name, "")
+        if len(s.description) >= len(prev):
+            by_name[s.name] = s.description
+
+    # Document frequency for simple IDF weighting (rare tokens matter more)
+    doc_count = len(by_name)
+    df: Dict[str, int] = defaultdict(int)
+    name_tok_map: Dict[str, set] = {}
+    desc_tok_map: Dict[str, set] = {}
+    for name, desc in by_name.items():
+        nt = set(tokenize(name.replace("-", " ").replace("_", " ")))
+        dt = set(tokenize(desc))
+        name_tok_map[name] = nt
+        desc_tok_map[name] = dt
+        for tok in nt | dt:
+            df[tok] += 1
+
+    unique_qt = list(dict.fromkeys(query_tokens))
+    scored: List[Tuple[float, str]] = []
+    for name in by_name:
+        nt = name_tok_map[name]
+        dt = desc_tok_map[name]
+        raw = 0.0
+        for qt in unique_qt:
+            idf = math.log((doc_count + 1.0) / (df.get(qt, 0) + 1.0)) + 1.0
+            if qt in nt:
+                raw += 3.0 * idf
+            elif qt in dt:
+                raw += 1.0 * idf
+        if raw >= min_score:
+            scored.append((raw, name))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda kv: (-kv[0], kv[1]))
+    top_score = scored[0][0]
+    floor = max(min_score, top_score * relative_cutoff)
+    filtered = [(round(sc, 1), name) for sc, name in scored if sc >= floor][:limit]
+    return filtered  # type: ignore[return-value]
 
 
 def matches_pattern(name: str, patterns: Sequence[str]) -> bool:
@@ -596,10 +640,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_auto = sub.add_parser("auto", help="Match skills dynamically via SKILL.md frontmatter")
     p_auto.add_argument("text", nargs="+")
     p_auto.add_argument("--apply", action="store_true", help="Enable matched skills")
-    p_auto.add_argument("--min-score", type=int, default=2)
+    p_auto.add_argument("--min-score", type=float, default=4.5)
     p_auto.add_argument("--limit", type=int, default=12)
     p_auto.add_argument("--dry-run", action="store_true")
     p_auto.set_defaults(cmd="auto")
+
+    p_focus = sub.add_parser("focus", help="Keep ONLY skills matching a task live and park the rest")
+    p_focus.add_argument("text", nargs="+")
+    p_focus.add_argument("--keep", action="append", default=[], help="Extra skill name to keep live")
+    p_focus.add_argument("--min-score", type=float, default=4.5)
+    p_focus.add_argument("--limit", type=int, default=12)
+    p_focus.add_argument("--apply", action="store_true", help="Apply focus mode (otherwise preview)")
+    p_focus.add_argument("--dry-run", action="store_true")
+    p_focus.set_defaults(cmd="focus")
 
     p_doc = sub.add_parser("doctor", help="Audit dangling symlinks, duplicate real copies, and missing SKILL.md")
     p_doc.add_argument("--fix", action="store_true", help="Safely remove dangling symlinks")
@@ -775,6 +828,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             applied = payload["applied"]  # type: ignore[index]
             prefix = "[dry-run] " if args.dry_run else ""
             print(f"{prefix}Enabled {applied['count']} matched skill instance(s).")  # type: ignore[index]
+        return 0
+
+    if args.cmd == "focus":
+        query = " ".join(args.text)
+        matches = match_skills(roots, query, min_score=args.min_score, limit=args.limit)
+        desired = {nm for _, nm in matches} | set(args.keep) | set(PROTECTED_SKILLS)
+        current_live = set(unique_live_weights(roots).keys())
+        to_park = sorted(current_live - desired)
+        to_enable = sorted(desired - current_live)
+        payload = {
+            "query": query,
+            "matched": [{"score": sc, "name": nm} for sc, nm in matches],
+            "keep": sorted(desired),
+            "park_count": len(to_park),
+            "enable_count": len(to_enable),
+        }
+        if args.apply:
+            dis_res = toggle_targets(roots, vault, to_park, "disable", custom_packs, dry_run=args.dry_run)
+            en_res = toggle_targets(roots, vault, to_enable, "enable", custom_packs, dry_run=args.dry_run)
+            payload["applied"] = {
+                "dry_run": args.dry_run,
+                "parked_instances": dis_res["count"],
+                "enabled_instances": en_res["count"],
+            }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+            return 0
+        print(f"Focus query: {query}")
+        print(f"Keeping live ({len(desired)}): {', '.join(sorted(desired))}")
+        print(f"Would park {len(to_park)} unique skill(s), enable {len(to_enable)} unique skill(s).")
+        if args.apply:
+            ap = payload["applied"]  # type: ignore[index]
+            prefix = "[dry-run] " if args.dry_run else ""
+            print(f"{prefix}Parked {ap['parked_instances']} instance(s), enabled {ap['enabled_instances']} instance(s).")  # type: ignore[index]
         return 0
 
     if args.cmd == "doctor":

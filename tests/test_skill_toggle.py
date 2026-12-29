@@ -194,3 +194,16 @@ def test_top_budget_and_presets(tmp_path: Path) -> None:
     assert res["enabled_count"] == 2
     assert (skills_dir / "huge").exists()
     assert (skills_dir / "medium").exists()
+
+
+def test_idf_ranking_filters_noise(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "skills"
+    vault = tmp_path / "vault"
+    make_skill(skills_dir, "threejs-shaders", "Custom GLSL and WGSL shaders for WebGPU scenes.")
+    make_skill(skills_dir, "noise-skill", "General rendering utilities and tools.")
+    make_skill(skills_dir, "unrelated", "Database migrations and SQL schemas.")
+
+    roots = discover_roots(vault=vault, explicit_roots=[skills_dir])
+    matches = match_skills(roots, "custom glsl webgpu shader in threejs")
+    names = [nm for _, nm in matches]
+    assert names == ["threejs-shaders"]
